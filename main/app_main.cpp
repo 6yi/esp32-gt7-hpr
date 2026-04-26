@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -42,8 +43,6 @@ static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 1000;
 static constexpr uint32_t PACKET_TIMEOUT_MS = 1500;
 static constexpr uint32_t HPR_PHASE2_DELAY_MS = 60;
 static constexpr uint32_t FAN_SIGNAL_HOLD_MS = 1200;
-static constexpr float FAN_RISE_RATE_PCT_PER_S = 180.0f;
-static constexpr float FAN_FALL_RATE_PCT_PER_S = 80.0f;
 static constexpr gpio_num_t FAN1_PWM_PIN = GPIO_NUM_4;
 static constexpr gpio_num_t FAN2_PWM_PIN = GPIO_NUM_5;
 static constexpr uint32_t FAN_PWM_FREQ_HZ = 25000;
@@ -53,6 +52,9 @@ static constexpr ledc_channel_t FAN1_PWM_CHANNEL = LEDC_CHANNEL_0;
 static constexpr ledc_channel_t FAN2_PWM_CHANNEL = LEDC_CHANNEL_1;
 static constexpr ledc_timer_bit_t FAN_PWM_RESOLUTION = LEDC_TIMER_8_BIT;
 static constexpr uint32_t FAN_PWM_MAX_DUTY = 255;
+static constexpr size_t FAN_CURVE_POINTS_MAX_LEN = 512;
+static constexpr size_t FAN_CURVE_POINT_COUNT_MAX = 5;
+static constexpr uint8_t FAN_CURVE_FIXED_POSITIONS[5] = {20, 40, 60, 80, 100};
 
 struct Settings {
     char wifi_ssid[64];
@@ -87,12 +89,14 @@ struct Settings {
     float fan_max_speed_kph;
     uint8_t fan_min_pwm_pct;
     uint8_t fan_max_pwm_pct;
-    uint8_t fan_rise_curve_p25_pct;
-    uint8_t fan_rise_curve_p50_pct;
-    uint8_t fan_rise_curve_p75_pct;
-    uint8_t fan_fall_curve_p25_pct;
-    uint8_t fan_fall_curve_p50_pct;
-    uint8_t fan_fall_curve_p75_pct;
+    uint16_t fan_response_ms;
+    uint8_t fan_curve_pwm[5];
+    char fan_curve_points[FAN_CURVE_POINTS_MAX_LEN];
+};
+
+struct FanCurvePoint {
+    uint8_t pos_pct;
+    uint8_t pwm_pct;
 };
 
 struct Telemetry {
@@ -212,45 +216,153 @@ static float lerpf(float a, float b, float t) {
     return a + ((b - a) * t);
 }
 
-static float fan_curve_output_points(float min_pwm, float max_pwm, float p25, float p50, float p75, float ratio) {
-    float y0 = min_pwm;
-    float y1 = p25;
-    float y2 = p50;
-    float y3 = p75;
-    float y4 = max_pwm;
-
-    if (ratio <= 0.25f) {
-        return lerpf(y0, y1, ratio / 0.25f);
+static void fan_curve_points_to_string(const std::vector<FanCurvePoint> &points, char *out, size_t out_len) {
+    if (out_len == 0) {
+        return;
     }
-    if (ratio <= 0.50f) {
-        return lerpf(y1, y2, (ratio - 0.25f) / 0.25f);
+    out[0] = '\0';
+    size_t used = 0;
+    for (size_t i = 0; i < points.size(); ++i) {
+        int written = snprintf(out + used, out_len - used, "%s%u:%u",
+                               i == 0 ? "" : ",",
+                               points[i].pos_pct,
+                               points[i].pwm_pct);
+        if (written <= 0 || static_cast<size_t>(written) >= out_len - used) {
+            break;
+        }
+        used += static_cast<size_t>(written);
     }
-    if (ratio <= 0.75f) {
-        return lerpf(y2, y3, (ratio - 0.50f) / 0.25f);
-    }
-    return lerpf(y3, y4, (ratio - 0.75f) / 0.25f);
 }
 
-static float fan_curve_output(const Settings *settings, float speed_kph, bool rising_speed) {
+static std::vector<FanCurvePoint> parse_fan_curve_points(const char *encoded) {
+    std::vector<FanCurvePoint> points;
+    if (encoded == nullptr || *encoded == '\0') {
+        return points;
+    }
+
+    const char *p = encoded;
+    while (*p != '\0') {
+        char *end = nullptr;
+        long pos = strtol(p, &end, 10);
+        if (end == p || *end != ':') {
+            break;
+        }
+        p = end + 1;
+        long pwm = strtol(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        points.push_back({static_cast<uint8_t>(std::max(0L, std::min(100L, pos))),
+                          static_cast<uint8_t>(std::max(0L, std::min(100L, pwm)))});
+        p = (*end == ',') ? (end + 1) : end;
+        if (*end == '\0') {
+            break;
+        }
+    }
+    return points;
+}
+
+static std::vector<FanCurvePoint> sanitize_fan_curve_points(std::vector<FanCurvePoint> points, uint8_t min_pwm, uint8_t max_pwm) {
+    std::vector<FanCurvePoint> sanitized;
+    for (const auto &point : points) {
+        sanitized.push_back({
+            clamp_byte(point.pos_pct, 1, 100),
+            clamp_byte(point.pwm_pct, min_pwm, max_pwm),
+        });
+    }
+    std::sort(sanitized.begin(), sanitized.end(), [](const FanCurvePoint &a, const FanCurvePoint &b) {
+        return a.pos_pct < b.pos_pct;
+    });
+
+    std::vector<FanCurvePoint> deduped;
+    for (const auto &point : sanitized) {
+        if (!deduped.empty() && deduped.back().pos_pct == point.pos_pct) {
+            deduped.back().pwm_pct = point.pwm_pct;
+        } else {
+            deduped.push_back(point);
+        }
+    }
+
+    if (deduped.size() > FAN_CURVE_POINT_COUNT_MAX) {
+        deduped.resize(FAN_CURVE_POINT_COUNT_MAX);
+    }
+
+    if (deduped.empty()) {
+        deduped.push_back({20, clamp_byte(min_pwm + ((max_pwm - min_pwm) * 1 / 5), min_pwm, max_pwm)});
+        deduped.push_back({40, clamp_byte(min_pwm + ((max_pwm - min_pwm) * 2 / 5), min_pwm, max_pwm)});
+        deduped.push_back({60, clamp_byte(min_pwm + ((max_pwm - min_pwm) * 3 / 5), min_pwm, max_pwm)});
+        deduped.push_back({80, clamp_byte(min_pwm + ((max_pwm - min_pwm) * 4 / 5), min_pwm, max_pwm)});
+        deduped.push_back({100, max_pwm});
+    }
+    return deduped;
+}
+
+static uint8_t sample_fan_curve_pwm(const std::vector<FanCurvePoint> &points, uint8_t min_pwm, uint8_t max_pwm, uint8_t pos_pct) {
+    if (points.empty()) {
+        return clamp_byte(min_pwm, min_pwm, max_pwm);
+    }
+
+    float x = pos_pct / 100.0f;
+    float prev_x = 0.0f;
+    float prev_y = static_cast<float>(min_pwm);
+    for (const auto &point : points) {
+        float cur_x = point.pos_pct / 100.0f;
+        float cur_y = static_cast<float>(point.pwm_pct);
+        if (x <= cur_x) {
+            return clamp_byte(static_cast<int>(lroundf(lerpf(prev_y, cur_y, (x - prev_x) / std::max(0.001f, cur_x - prev_x)))), min_pwm, max_pwm);
+        }
+        prev_x = cur_x;
+        prev_y = cur_y;
+    }
+    return clamp_byte(static_cast<int>(lroundf(lerpf(prev_y, static_cast<float>(max_pwm),
+                                                     (x - prev_x) / std::max(0.001f, 1.0f - prev_x)))), min_pwm, max_pwm);
+}
+
+static std::vector<FanCurvePoint> normalize_fixed_fan_curve_points(std::vector<FanCurvePoint> points, uint8_t min_pwm, uint8_t max_pwm) {
+    std::vector<FanCurvePoint> sanitized = sanitize_fan_curve_points(std::move(points), min_pwm, max_pwm);
+    const uint8_t fixed_positions[5] = {20, 40, 60, 80, 100};
+    std::vector<FanCurvePoint> normalized;
+    normalized.reserve(5);
+    for (uint8_t pos : fixed_positions) {
+        normalized.push_back({pos, sample_fan_curve_pwm(sanitized, min_pwm, max_pwm, pos)});
+    }
+    normalized.back().pwm_pct = max_pwm;
+    return normalized;
+}
+
+static float fan_curve_output(const Settings *settings, float speed_kph) {
     if (settings->fan_max_speed_kph <= settings->fan_min_speed_kph) {
         return settings->fan_min_pwm_pct;
     }
 
     float ratio = clamp01((speed_kph - settings->fan_min_speed_kph) / (settings->fan_max_speed_kph - settings->fan_min_speed_kph));
-    if (rising_speed) {
-        return fan_curve_output_points(settings->fan_min_pwm_pct,
-                                       settings->fan_max_pwm_pct,
-                                       settings->fan_rise_curve_p25_pct,
-                                       settings->fan_rise_curve_p50_pct,
-                                       settings->fan_rise_curve_p75_pct,
-                                       ratio);
+    std::vector<FanCurvePoint> points;
+    points.reserve(5);
+    for (size_t i = 0; i < 5; ++i) {
+        points.push_back({FAN_CURVE_FIXED_POSITIONS[i], settings->fan_curve_pwm[i]});
     }
-    return fan_curve_output_points(settings->fan_min_pwm_pct,
-                                   settings->fan_max_pwm_pct,
-                                   settings->fan_fall_curve_p25_pct,
-                                   settings->fan_fall_curve_p50_pct,
-                                   settings->fan_fall_curve_p75_pct,
-                                   ratio);
+
+    float prev_x = 0.0f;
+    float prev_y = static_cast<float>(settings->fan_min_pwm_pct);
+    for (const auto &point : points) {
+        float x = point.pos_pct / 100.0f;
+        float y = static_cast<float>(point.pwm_pct);
+        if (ratio <= x) {
+            return lerpf(prev_y, y, (ratio - prev_x) / std::max(0.001f, x - prev_x));
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    return prev_y;
+}
+
+static void get_fan_curve_preview_points(const Settings &settings, FanCurvePoint out_points[5]) {
+    for (int i = 0; i < 5; ++i) {
+        out_points[i] = {
+            FAN_CURVE_FIXED_POSITIONS[i],
+            settings.fan_curve_pwm[i],
+        };
+    }
 }
 
 static uint32_t load_le32(const uint8_t *data, size_t offset) {
@@ -682,12 +794,13 @@ static void settings_defaults(Settings *s) {
     s->fan_max_speed_kph = 180.0f;
     s->fan_min_pwm_pct = 20;
     s->fan_max_pwm_pct = 100;
-    s->fan_rise_curve_p25_pct = 32;
-    s->fan_rise_curve_p50_pct = 52;
-    s->fan_rise_curve_p75_pct = 78;
-    s->fan_fall_curve_p25_pct = 26;
-    s->fan_fall_curve_p50_pct = 40;
-    s->fan_fall_curve_p75_pct = 62;
+    s->fan_response_ms = 260;
+    s->fan_curve_pwm[0] = 32;
+    s->fan_curve_pwm[1] = 52;
+    s->fan_curve_pwm[2] = 78;
+    s->fan_curve_pwm[3] = 90;
+    s->fan_curve_pwm[4] = 100;
+    strncpy(s->fan_curve_points, "20:32,40:52,60:78,80:90,100:100", sizeof(s->fan_curve_points) - 1);
 }
 
 static void settings_sanitize(Settings *s) {
@@ -720,12 +833,14 @@ static void settings_sanitize(Settings *s) {
     s->fan_max_speed_kph = clampf(s->fan_max_speed_kph, s->fan_min_speed_kph + 1.0f, 400.0f);
     s->fan_min_pwm_pct = clamp_byte(s->fan_min_pwm_pct, 0, 100);
     s->fan_max_pwm_pct = clamp_byte(s->fan_max_pwm_pct, s->fan_min_pwm_pct, 100);
-    s->fan_rise_curve_p25_pct = clamp_byte(s->fan_rise_curve_p25_pct, s->fan_min_pwm_pct, s->fan_max_pwm_pct);
-    s->fan_rise_curve_p50_pct = clamp_byte(s->fan_rise_curve_p50_pct, s->fan_rise_curve_p25_pct, s->fan_max_pwm_pct);
-    s->fan_rise_curve_p75_pct = clamp_byte(s->fan_rise_curve_p75_pct, s->fan_rise_curve_p50_pct, s->fan_max_pwm_pct);
-    s->fan_fall_curve_p25_pct = clamp_byte(s->fan_fall_curve_p25_pct, s->fan_min_pwm_pct, s->fan_max_pwm_pct);
-    s->fan_fall_curve_p50_pct = clamp_byte(s->fan_fall_curve_p50_pct, s->fan_fall_curve_p25_pct, s->fan_max_pwm_pct);
-    s->fan_fall_curve_p75_pct = clamp_byte(s->fan_fall_curve_p75_pct, s->fan_fall_curve_p50_pct, s->fan_max_pwm_pct);
+    s->fan_response_ms = static_cast<uint16_t>(std::min(5000, std::max(0, static_cast<int>(s->fan_response_ms))));
+    std::vector<FanCurvePoint> points;
+    points.reserve(5);
+    for (size_t i = 0; i < 5; ++i) {
+        s->fan_curve_pwm[i] = clamp_byte(s->fan_curve_pwm[i], s->fan_min_pwm_pct, s->fan_max_pwm_pct);
+        points.push_back({FAN_CURVE_FIXED_POSITIONS[i], s->fan_curve_pwm[i]});
+    }
+    fan_curve_points_to_string(points, s->fan_curve_points, sizeof(s->fan_curve_points));
 }
 
 static esp_err_t settings_load() {
@@ -783,33 +898,57 @@ static esp_err_t settings_load() {
     nvs_get_blob(nvs, "fan_vmax", &s_settings.fan_max_speed_kph, &size);
     nvs_get_u8(nvs, "fan_pmin", &s_settings.fan_min_pwm_pct);
     nvs_get_u8(nvs, "fan_pmax", &s_settings.fan_max_pwm_pct);
-    esp_err_t fan_r25_err = nvs_get_u8(nvs, "fan_r25", &s_settings.fan_rise_curve_p25_pct);
-    esp_err_t fan_r50_err = nvs_get_u8(nvs, "fan_r50", &s_settings.fan_rise_curve_p50_pct);
-    esp_err_t fan_r75_err = nvs_get_u8(nvs, "fan_r75", &s_settings.fan_rise_curve_p75_pct);
-    esp_err_t fan_f25_err = nvs_get_u8(nvs, "fan_f25", &s_settings.fan_fall_curve_p25_pct);
-    esp_err_t fan_f50_err = nvs_get_u8(nvs, "fan_f50", &s_settings.fan_fall_curve_p50_pct);
-    esp_err_t fan_f75_err = nvs_get_u8(nvs, "fan_f75", &s_settings.fan_fall_curve_p75_pct);
-    uint8_t legacy_curve = 0;
-    if (fan_r25_err != ESP_OK && nvs_get_u8(nvs, "fan_p25", &legacy_curve) == ESP_OK) {
-        s_settings.fan_rise_curve_p25_pct = legacy_curve;
-        s_settings.fan_fall_curve_p25_pct = legacy_curve;
+    nvs_get_u16(nvs, "fan_rsp", &s_settings.fan_response_ms);
+    uint8_t fan_curve_absolute = 0;
+    esp_err_t fan_abs_err = nvs_get_u8(nvs, "fan_abs", &fan_curve_absolute);
+    esp_err_t fan20_err = nvs_get_u8(nvs, "fan_c20", &s_settings.fan_curve_pwm[0]);
+    esp_err_t fan40_err = nvs_get_u8(nvs, "fan_c40", &s_settings.fan_curve_pwm[1]);
+    esp_err_t fan60_err = nvs_get_u8(nvs, "fan_c60", &s_settings.fan_curve_pwm[2]);
+    esp_err_t fan80_err = nvs_get_u8(nvs, "fan_c80", &s_settings.fan_curve_pwm[3]);
+    esp_err_t fan100_err = nvs_get_u8(nvs, "fan_c100", &s_settings.fan_curve_pwm[4]);
+    if (fan20_err != ESP_OK || fan40_err != ESP_OK || fan60_err != ESP_OK || fan80_err != ESP_OK || fan100_err != ESP_OK) {
+        size = sizeof(s_settings.fan_curve_points);
+        esp_err_t fan_curve_err = nvs_get_str(nvs, "fan_curve", s_settings.fan_curve_points, &size);
+        if (fan_curve_err != ESP_OK) {
+            uint8_t x1 = 25, x2 = 50, x3 = 75;
+            uint8_t y1 = 32, y2 = 52, y3 = 78;
+            nvs_get_u8(nvs, "fan_x1", &x1);
+            nvs_get_u8(nvs, "fan_x2", &x2);
+            nvs_get_u8(nvs, "fan_x3", &x3);
+            if (nvs_get_u8(nvs, "fan_y1", &y1) != ESP_OK) {
+                nvs_get_u8(nvs, "fan_r25", &y1);
+                nvs_get_u8(nvs, "fan_p25", &y1);
+            }
+            if (nvs_get_u8(nvs, "fan_y2", &y2) != ESP_OK) {
+                nvs_get_u8(nvs, "fan_r50", &y2);
+                nvs_get_u8(nvs, "fan_p50", &y2);
+            }
+            if (nvs_get_u8(nvs, "fan_y3", &y3) != ESP_OK) {
+                nvs_get_u8(nvs, "fan_r75", &y3);
+                nvs_get_u8(nvs, "fan_p75", &y3);
+            }
+            std::vector<FanCurvePoint> fallback = {{x1, y1}, {x2, y2}, {x3, y3}};
+            fallback = normalize_fixed_fan_curve_points(fallback, s_settings.fan_min_pwm_pct, s_settings.fan_max_pwm_pct);
+            for (size_t i = 0; i < 5; ++i) {
+                s_settings.fan_curve_pwm[i] = fallback[i].pwm_pct;
+            }
+        } else {
+            std::vector<FanCurvePoint> loaded = normalize_fixed_fan_curve_points(
+                parse_fan_curve_points(s_settings.fan_curve_points),
+                s_settings.fan_min_pwm_pct,
+                s_settings.fan_max_pwm_pct);
+            for (size_t i = 0; i < 5; ++i) {
+                s_settings.fan_curve_pwm[i] = loaded[i].pwm_pct;
+            }
+        }
     }
-    if (fan_r50_err != ESP_OK && nvs_get_u8(nvs, "fan_p50", &legacy_curve) == ESP_OK) {
-        s_settings.fan_rise_curve_p50_pct = legacy_curve;
-        s_settings.fan_fall_curve_p50_pct = legacy_curve;
-    }
-    if (fan_r75_err != ESP_OK && nvs_get_u8(nvs, "fan_p75", &legacy_curve) == ESP_OK) {
-        s_settings.fan_rise_curve_p75_pct = legacy_curve;
-        s_settings.fan_fall_curve_p75_pct = legacy_curve;
-    }
-    if (fan_f25_err != ESP_OK) {
-        s_settings.fan_fall_curve_p25_pct = s_settings.fan_rise_curve_p25_pct;
-    }
-    if (fan_f50_err != ESP_OK) {
-        s_settings.fan_fall_curve_p50_pct = s_settings.fan_rise_curve_p50_pct;
-    }
-    if (fan_f75_err != ESP_OK) {
-        s_settings.fan_fall_curve_p75_pct = s_settings.fan_rise_curve_p75_pct;
+    if (fan_abs_err != ESP_OK || fan_curve_absolute == 0) {
+        for (size_t i = 0; i < 5; ++i) {
+            s_settings.fan_curve_pwm[i] = clamp_byte(
+                static_cast<int>(lroundf((static_cast<float>(s_settings.fan_max_pwm_pct) * s_settings.fan_curve_pwm[i]) / 100.0f)),
+                s_settings.fan_min_pwm_pct,
+                s_settings.fan_max_pwm_pct);
+        }
     }
     nvs_close(nvs);
 
@@ -852,12 +991,14 @@ static esp_err_t settings_save() {
     ESP_RETURN_ON_ERROR(nvs_set_blob(nvs, "fan_vmax", &s_settings.fan_max_speed_kph, sizeof(float)), TAG, "nvs_set_blob fan_vmax");
     ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_pmin", s_settings.fan_min_pwm_pct), TAG, "nvs_set_u8 fan_pmin");
     ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_pmax", s_settings.fan_max_pwm_pct), TAG, "nvs_set_u8 fan_pmax");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_r25", s_settings.fan_rise_curve_p25_pct), TAG, "nvs_set_u8 fan_r25");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_r50", s_settings.fan_rise_curve_p50_pct), TAG, "nvs_set_u8 fan_r50");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_r75", s_settings.fan_rise_curve_p75_pct), TAG, "nvs_set_u8 fan_r75");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_f25", s_settings.fan_fall_curve_p25_pct), TAG, "nvs_set_u8 fan_f25");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_f50", s_settings.fan_fall_curve_p50_pct), TAG, "nvs_set_u8 fan_f50");
-    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_f75", s_settings.fan_fall_curve_p75_pct), TAG, "nvs_set_u8 fan_f75");
+    ESP_RETURN_ON_ERROR(nvs_set_u16(nvs, "fan_rsp", s_settings.fan_response_ms), TAG, "nvs_set_u16 fan_rsp");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_abs", 1), TAG, "nvs_set_u8 fan_abs");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_c20", s_settings.fan_curve_pwm[0]), TAG, "nvs_set_u8 fan_c20");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_c40", s_settings.fan_curve_pwm[1]), TAG, "nvs_set_u8 fan_c40");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_c60", s_settings.fan_curve_pwm[2]), TAG, "nvs_set_u8 fan_c60");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_c80", s_settings.fan_curve_pwm[3]), TAG, "nvs_set_u8 fan_c80");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "fan_c100", s_settings.fan_curve_pwm[4]), TAG, "nvs_set_u8 fan_c100");
+    ESP_RETURN_ON_ERROR(nvs_set_str(nvs, "fan_curve", s_settings.fan_curve_points), TAG, "nvs_set_str fan_curve");
     ESP_RETURN_ON_ERROR(nvs_commit(nvs), TAG, "nvs_commit");
     nvs_close(nvs);
     return ESP_OK;
@@ -968,116 +1109,68 @@ static int render_page(char *body, size_t body_len, const char *message) {
     std::string wifi_ssid = html_escape(settings.wifi_ssid);
     std::string wifi_password = html_escape(settings.wifi_password);
     std::string ps5_ip = html_escape(settings.ps5_ip);
-    char fan_rise_curve_points[256];
-    snprintf(fan_rise_curve_points, sizeof(fan_rise_curve_points),
-             "0,90 60,%.1f 120,%.1f 180,%.1f 240,0",
-             90.0f - (settings.fan_rise_curve_p25_pct * 0.9f),
-             90.0f - (settings.fan_rise_curve_p50_pct * 0.9f),
-             90.0f - (settings.fan_rise_curve_p75_pct * 0.9f));
-    char fan_fall_curve_points[256];
-    snprintf(fan_fall_curve_points, sizeof(fan_fall_curve_points),
-             "0,0 60,%.1f 120,%.1f 180,%.1f 240,90",
-             90.0f - (settings.fan_fall_curve_p75_pct * 0.9f),
-             90.0f - (settings.fan_fall_curve_p50_pct * 0.9f),
-             90.0f - (settings.fan_fall_curve_p25_pct * 0.9f));
-
+    FanCurvePoint fan_points[5];
+    get_fan_curve_preview_points(settings, fan_points);
+    char fan_curve_points[256];
+    snprintf(fan_curve_points, sizeof(fan_curve_points),
+             "0,90 48,%.1f 96,%.1f 144,%.1f 192,%.1f 240,%.1f",
+             90.0f - (fan_points[0].pwm_pct * 0.9f),
+             90.0f - (fan_points[1].pwm_pct * 0.9f),
+             90.0f - (fan_points[2].pwm_pct * 0.9f),
+             90.0f - (fan_points[3].pwm_pct * 0.9f),
+             90.0f - (fan_points[4].pwm_pct * 0.9f));
     return snprintf(body, body_len,
              "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
              "<title>GT7 HPR S3</title><style>"
              "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#eef2f7;margin:0;color:#112033}"
-             ".wrap{max-width:880px;margin:0 auto;padding:24px}.card{background:#fff;border-radius:18px;padding:20px;box-shadow:0 18px 40px rgba(17,32,51,.10);margin-bottom:16px}"
-             "h1{margin:0 0 8px;font-size:32px}.muted{color:#5f7186}.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}"
-             "label{display:block;font-weight:700;margin:10px 0 6px}input{width:100%%;padding:12px;border:1px solid #cbd5e1;border-radius:12px;box-sizing:border-box}"
-             "input[type=checkbox]{width:auto;transform:scale(1.2);margin-right:8px}"
-             "button{padding:12px 16px;border:0;border-radius:12px;background:#0f766e;color:#fff;font-weight:700;margin-right:8px}.ghost{background:#334155}"
-             ".pill{display:inline-block;background:#e2e8f0;border-radius:999px;padding:8px 12px;margin:0 8px 8px 0}.ok{color:#0f766e;font-weight:700}"
-             ".curvebox{background:#f8fafc;border:1px solid #cbd5e1;border-radius:14px;padding:12px;margin-top:10px}"
+             ".wrap{max-width:760px;margin:0 auto;padding:20px}.card{background:#fff;border-radius:14px;padding:16px;margin-bottom:14px}"
+             ".row{display:grid;grid-template-columns:1fr 1fr;gap:12px}label{display:block;font-weight:700;margin:8px 0 6px}"
+             "input{width:100%%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;box-sizing:border-box}"
+             "input[type=checkbox]{width:auto;transform:scale(1.15);margin-right:8px;vertical-align:middle}"
+             "button{padding:10px 14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-weight:700;margin-right:8px}"
+             ".ghost{background:#334155}.muted{color:#5f7186}.ok{color:#0f766e;font-weight:700}.curvebox{background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:12px;margin-top:12px}"
              "</style></head><body><div class='wrap'>"
-             "<div class='card'><h1>GT7 HPR S3</h1><div class='muted'>ESP32-S3 + P1000 配置页</div>%s</div>"
-             "<div class='card'><div class='pill'><b>设备热点 IP</b> %s</div><div class='pill'><b>连上路由后的 IP</b> %s</div><div class='pill'><b>PS5 IP</b> %s</div><div class='pill'><b>P1000 连接</b> %s</div>"
-             "<div class='pill'><b>当前刹车</b> %.1f%%</div><div class='pill'><b>ABS 输入强度</b> %.1f%%</div><div class='pill'><b>ABS 实际输出</b> %.1f%%</div>"
-             "<div class='pill'><b>TC 输入强度</b> %.1f%%</div><div class='pill'><b>TC 实际输出</b> %.1f%%</div><div class='pill'><b>TC 标志位</b> %s</div>"
-             "<div class='pill'><b>当前转速</b> %.0f</div><div class='pill'><b>提示转速下限</b> %u</div><div class='pill'><b>提示转速上限</b> %u</div><div class='pill'><b>高转速震动输出</b> %.1f%%</div><div class='pill'><b>原始 Flags</b> 0x%04X</div><div class='pill'><b>当前风扇占空比</b> %.0f%%</div></div>"
-             "<div class='card'><form method='post' action='/save'>"
+             "<div class='card'><h1 style='margin:0 0 6px'>GT7 HPR S3</h1><div class='muted'>稳定版完整配置页</div>%s</div>"
+             "<div class='card'><div>热点 IP: %s</div><div>路由 IP: %s</div><div>PS5 IP: %s</div><div>P1000: %s</div><div>当前风扇: %.0f%%</div></div>"
+             "<div class='card'><form id='configForm' method='post' action='/save'>"
              "<h2>网络设置</h2><div class='row'><div><label>要连接的 Wi‑Fi 名称</label><input name='wifiSsid' value='%s'></div><div><label>Wi‑Fi 密码</label><input name='wifiPassword' value='%s'></div></div>"
              "<label>PS5 的 IP 地址</label><input name='ps5IP' value='%s'>"
-             "<h2>ABS 震动</h2><div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' step='1' name='absChannel' value='%u'></div>"
-             "<div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' step='1' name='absStrPct' value='%.0f'></div></div>"
-             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='30' step='0.1' name='absPulseHz' value='%.1f'></div></div>"
-             "<label>刹车踩到多少开始触发 ABS (%%)</label><input type='number' min='10' max='100' step='0.5' name='absBrakePct' value='%.1f'>"
-             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' step='1' name='absFMin' value='%u'></div>"
-             "<div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' step='1' name='absFMax' value='%u'></div></div>"
-             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='absAMin' value='%u'></div>"
-             "<div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='absAMax' value='%u'></div></div>"
-             "<h2>TC 震动</h2><div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' step='1' name='tcChannel' value='%u'></div>"
-             "<div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' step='1' name='tcStrPct' value='%.0f'></div></div>"
-             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='40' step='0.1' name='tcPulseHz' value='%.1f'></div></div>"
-             "<label>油门踩到多少时允许触发 TC (%%)</label><input type='number' min='5' max='100' step='0.5' name='tcThrottlePct' value='%.1f'>"
-             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' step='1' name='tcFMin' value='%u'></div>"
-             "<div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' step='1' name='tcFMax' value='%u'></div></div>"
-             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='tcAMin' value='%u'></div>"
-             "<div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='tcAMax' value='%u'></div></div>"
+             "<h2>ABS 震动</h2><div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' name='absChannel' value='%u'></div><div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' name='absStrPct' value='%.0f'></div></div>"
+             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='30' step='0.1' name='absPulseHz' value='%.1f'></div><div><label>刹车踩到多少开始触发 ABS (%%)</label><input type='number' min='10' max='100' step='0.5' name='absBrakePct' value='%.1f'></div></div>"
+             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' name='absFMin' value='%u'></div><div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' name='absFMax' value='%u'></div></div>"
+             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' name='absAMin' value='%u'></div><div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' name='absAMax' value='%u'></div></div>"
+             "<h2>TC 震动</h2><div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' name='tcChannel' value='%u'></div><div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' name='tcStrPct' value='%.0f'></div></div>"
+             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='40' step='0.1' name='tcPulseHz' value='%.1f'></div><div><label>油门踩到多少时允许触发 TC (%%)</label><input type='number' min='5' max='100' step='0.5' name='tcThrottlePct' value='%.1f'></div></div>"
+             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' name='tcFMin' value='%u'></div><div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' name='tcFMax' value='%u'></div></div>"
+             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' name='tcAMin' value='%u'></div><div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' name='tcAMax' value='%u'></div></div>"
              "<h2>高转速油门震动</h2><label><input type='checkbox' name='rpmEnable' %s>启用高转速时的油门震动</label>"
-             "<div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' step='1' name='rpmChannel' value='%u'></div>"
-             "<div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' step='1' name='rpmStrPct' value='%.0f'></div></div>"
-             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='60' step='0.1' name='rpmPulseHz' value='%.1f'></div>"
-             "<div><label>达到红线多少 %% 开始触发</label><input type='number' min='80' max='100' step='0.5' name='rpmTriggerPct' value='%.1f'></div></div>"
-             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' step='1' name='rpmFMin' value='%u'></div>"
-             "<div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' step='1' name='rpmFMax' value='%u'></div></div>"
-             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='rpmAMin' value='%u'></div>"
-             "<div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' step='1' name='rpmAMax' value='%u'></div></div>"
-             "<h2>风扇控制</h2><div class='muted'>默认 PWM 输出脚：GPIO4 / GPIO5，两个风扇会同步转速</div>"
-             "<div class='row'><div><label>车速到这里开始转风扇 (km/h)</label><input type='number' min='0' max='300' step='1' name='fanVMin' value='%.0f'></div>"
-             "<div><label>车速到这里转到最高 (km/h)</label><input type='number' min='1' max='400' step='1' name='fanVMax' value='%.0f'></div></div>"
-             "<div class='row'><div><label>风扇最小转速占空比 (%%)</label><input type='number' min='0' max='100' step='1' name='fanPMin' value='%u'></div>"
-             "<div><label>风扇最大转速占空比 (%%)</label><input type='number' min='0' max='100' step='1' name='fanPMax' value='%u'></div></div>"
-             "<div class='curvebox'><div class='muted'>升速曲线：车速越来越快时，风扇怎么往上加速</div>"
-             "<svg width='100%%' viewBox='0 0 260 110' style='margin-top:8px'><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,90 240,90'/><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,0 0,90'/><polyline id='fanRiseCurveLine' fill='none' stroke='#0f766e' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' points='%s'/></svg></div>"
-             "<div class='row'><div><label>车速到 25%% 区间时的风扇占空比</label><input id='fanRise25' type='number' min='0' max='100' step='1' name='fanRise25' value='%u'></div>"
-             "<div><label>车速到 50%% 区间时的风扇占空比</label><input id='fanRise50' type='number' min='0' max='100' step='1' name='fanRise50' value='%u'></div></div>"
-             "<div class='row'><div><label>车速到 75%% 区间时的风扇占空比</label><input id='fanRise75' type='number' min='0' max='100' step='1' name='fanRise75' value='%u'></div>"
-             "<div><label>自动整理规则</label><input value='每条曲线都会自动按从低到高排序' readonly></div></div>"
-             "<div class='curvebox'><div class='muted'>降速曲线：从满速开始，车速慢下来时风扇怎么往下减速</div>"
-             "<svg width='100%%' viewBox='0 0 260 110' style='margin-top:8px'><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,90 240,90'/><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,0 0,90'/><polyline id='fanFallCurveLine' fill='none' stroke='#1d4ed8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' points='%s'/></svg></div>"
-             "<div class='row'><div><label>从 100%% 车速回落到 75%% 时的风扇占空比</label><input id='fanFall75' type='number' min='0' max='100' step='1' name='fanFall75' value='%u'></div>"
-             "<div><label>从 100%% 车速回落到 50%% 时的风扇占空比</label><input id='fanFall50' type='number' min='0' max='100' step='1' name='fanFall50' value='%u'></div></div>"
-             "<div class='row'><div><label>从 100%% 车速回落到 25%% 时的风扇占空比</label><input id='fanFall25' type='number' min='0' max='100' step='1' name='fanFall25' value='%u'></div>"
-             "<div><label>调法建议</label><input value='想更跟手就把 75%% / 50%% / 25%% 这些回落点调高，想更平顺就调低' readonly></div></div>"
-             "<div style='margin-top:16px'><button type='submit'>保存配置</button><button class='ghost' type='submit' formaction='/test-abs'>测试 ABS</button><button class='ghost' type='submit' formaction='/test-tc'>测试 TC</button></div>"
+             "<div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' name='rpmChannel' value='%u'></div><div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' name='rpmStrPct' value='%.0f'></div></div>"
+             "<div class='row'><div><label>震动节奏 (Hz，每秒震几下)</label><input type='number' min='1' max='60' step='0.1' name='rpmPulseHz' value='%.1f'></div><div><label>达到红线多少 %% 开始触发</label><input type='number' min='80' max='100' step='0.5' name='rpmTriggerPct' value='%.1f'></div></div>"
+             "<div class='row'><div><label>轻微触发时的马达频率</label><input type='number' min='1' max='60' name='rpmFMin' value='%u'></div><div><label>强烈触发时的马达频率</label><input type='number' min='1' max='80' name='rpmFMax' value='%u'></div></div>"
+             "<div class='row'><div><label>轻微触发时的振动幅度</label><input type='number' min='1' max='100' name='rpmAMin' value='%u'></div><div><label>强烈触发时的振动幅度</label><input type='number' min='1' max='100' name='rpmAMax' value='%u'></div></div>"
+             "<h2>风扇控制</h2><div class='muted'>下面 5 个点填写的就是实际占空比百分比，不再按最大占空比二次换算。</div><div class='muted'>曲线按 20%% / 40%% / 60%% / 80%% / 100%% 这 5 个固定车速点插值。</div><div class='row'><div><label>车速到这里开始转风扇 (km/h)</label><input type='number' min='0' max='300' name='fanVMin' value='%.0f'></div><div><label>车速到这里转到最高 (km/h)</label><input type='number' min='1' max='400' name='fanVMax' value='%.0f'></div></div>"
+             "<div class='row'><div><label>风扇最小转速占空比 (%%)</label><input type='number' min='0' max='100' name='fanPMin' value='%u'></div><div><label>风扇最大转速占空比 (%%)</label><input type='number' min='0' max='100' name='fanPMax' value='%u'></div></div>"
+             "<label>风速变化延迟 ms</label><input type='number' min='0' max='5000' name='fanResponseMs' value='%u'>"
+             "<div class='curvebox'><div class='muted'>风扇曲线预览：横轴是车速区间，纵轴是实际占空比。</div><svg width='100%%' viewBox='0 0 260 110' style='margin-top:8px'><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,90 240,90'/><polyline fill='none' stroke='#94a3b8' stroke-width='1' points='0,0 0,90'/><polyline id='fanCurveLine' fill='none' stroke='#0f766e' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' points='%s'/></svg></div>"
+             "<div class='row'><div><label>20%% 车速点占空比</label><input id='fanPwm1' type='number' min='0' max='100' name='fanPwm1' value='%u'></div><div><label>40%% 车速点占空比</label><input id='fanPwm2' type='number' min='0' max='100' name='fanPwm2' value='%u'></div></div>"
+             "<div class='row'><div><label>60%% 车速点占空比</label><input id='fanPwm3' type='number' min='0' max='100' name='fanPwm3' value='%u'></div><div><label>80%% 车速点占空比</label><input id='fanPwm4' type='number' min='0' max='100' name='fanPwm4' value='%u'></div></div>"
+             "<label>100%% 车速点占空比</label><input id='fanPwm5' type='number' min='0' max='100' name='fanPwm5' value='%u'>"
+             "<div id='saveStatus' class='muted' style='margin-top:12px'></div>"
+             "<div style='margin-top:16px'><button id='saveBtn' type='button'>保存配置</button><button class='ghost' type='submit' formaction='/test-abs'>测试 ABS</button><button class='ghost' type='submit' formaction='/test-tc'>测试 TC</button></div>"
              "</form></div><script>"
-             "(()=>{const q=id=>document.getElementById(id);"
-             "const read=v=>{if(v===''||v==='-'||v===null)return null;const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(100,n)):null;};"
-             "const clamp=v=>Math.max(0,Math.min(100,Number(v)||0));"
-             "const bindCurve=(lineId,aId,bId,cId)=>{const line=q(lineId),a=q(aId),b=q(bId),c=q(cId);"
-             "const preview=()=>{let p0=read(a.value),p1=read(b.value),p2=read(c.value);if(p0===null)p0=0;if(p1===null)p1=p0;if(p2===null)p2=p1;if(p1<p0)p1=p0;if(p2<p1)p2=p1;"
-             "line.setAttribute('points',`0,90 60,${90-p0*0.9} 120,${90-p1*0.9} 180,${90-p2*0.9} 240,0`);};"
-             "const normalize=()=>{let p0=clamp(a.value),p1=clamp(b.value),p2=clamp(c.value);if(p1<p0)p1=p0;if(p2<p1)p2=p1;a.value=Math.round(p0);b.value=Math.round(p1);c.value=Math.round(p2);preview();};"
-             "[a,b,c].forEach(el=>el.addEventListener('input',preview));[a,b,c].forEach(el=>el.addEventListener('change',normalize));preview();};"
-             "bindCurve('fanRiseCurveLine','fanRise25','fanRise50','fanRise75');"
-             "(()=>{const q=id=>document.getElementById(id);const line=q('fanFallCurveLine'),a=q('fanFall75'),b=q('fanFall50'),c=q('fanFall25');"
-             "const read=v=>{if(v===''||v==='-'||v===null)return null;const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(100,n)):null;};"
-             "const clamp=v=>Math.max(0,Math.min(100,Number(v)||0));"
-             "const preview=()=>{let p75=read(a.value),p50=read(b.value),p25=read(c.value);if(p75===null)p75=0;if(p50===null)p50=p75;if(p25===null)p25=p50;if(p50>p75)p50=p75;if(p25>p50)p25=p50;"
-             "line.setAttribute('points',`0,0 60,${90-p75*0.9} 120,${90-p50*0.9} 180,${90-p25*0.9} 240,90`);};"
-             "const normalize=()=>{let p75=clamp(a.value),p50=clamp(b.value),p25=clamp(c.value);if(p50>p75)p50=p75;if(p25>p50)p25=p50;a.value=Math.round(p75);b.value=Math.round(p50);c.value=Math.round(p25);preview();};"
-             "[a,b,c].forEach(el=>el.addEventListener('input',preview));[a,b,c].forEach(el=>el.addEventListener('change',normalize));preview();})();})();"
+             "(()=>{const q=id=>document.getElementById(id);const line=q('fanCurveLine');const ids=['fanPwm1','fanPwm2','fanPwm3','fanPwm4','fanPwm5'];const clamp=v=>Math.max(0,Math.min(100,Number(v)||0));const redraw=()=>{const vals=ids.map(id=>clamp(q(id).value));line.setAttribute('points',`0,90 48,${90-vals[0]*0.9} 96,${90-vals[1]*0.9} 144,${90-vals[2]*0.9} 192,${90-vals[3]*0.9} 240,${90-vals[4]*0.9}`);};ids.forEach(id=>q(id).addEventListener('input',redraw));redraw();})();"
+             "(()=>{const form=document.getElementById('configForm');const btn=document.getElementById('saveBtn');const status=document.getElementById('saveStatus');"
+             "btn.addEventListener('click',async()=>{btn.disabled=true;status.textContent='正在保存...';"
+             "try{const body=new URLSearchParams(new FormData(form));const res=await fetch('/save',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body.toString()});"
+             "const text=(await res.text()).trim();if(!res.ok)throw new Error(text||`HTTP ${res.status}`);status.textContent='配置已保存';setTimeout(()=>window.location.href='/?t='+Date.now(),700);}"
+             "catch(e){status.textContent='保存失败：'+(e&&e.message?e.message:'请求错误');}"
+             "finally{btn.disabled=false;}});})();"
              "</script></div></body></html>",
              msg_html.c_str(),
              s_wifi_ap_ip,
              s_wifi_sta_connected ? s_wifi_sta_ip : "-",
              settings.ps5_ip,
              (s_p1000_handle != nullptr) ? "Connected" : "Waiting",
-             runtime.latest.brake_pct,
-             runtime.latest.abs_raw_pct,
-             runtime.abs_output_pct,
-             runtime.latest.tc_raw_pct,
-             runtime.tc_output_pct,
-             runtime.latest.tc_active ? "开" : "关",
-             runtime.latest.rpm,
-             runtime.latest.rpm_alert_min,
-             runtime.latest.rpm_alert_max,
-             runtime.rpm_output_pct,
-             runtime.latest.flags,
              runtime.fan_output_pct,
              wifi_ssid.c_str(),
              wifi_password.c_str(),
@@ -1111,19 +1204,18 @@ static int render_page(char *body, size_t body_len, const char *message) {
              settings.fan_max_speed_kph,
              settings.fan_min_pwm_pct,
              settings.fan_max_pwm_pct,
-             fan_rise_curve_points,
-             settings.fan_rise_curve_p25_pct,
-             settings.fan_rise_curve_p50_pct,
-             settings.fan_rise_curve_p75_pct,
-             fan_fall_curve_points,
-             settings.fan_fall_curve_p75_pct,
-             settings.fan_fall_curve_p50_pct,
-             settings.fan_fall_curve_p25_pct);
+             settings.fan_response_ms,
+             fan_curve_points,
+             fan_points[0].pwm_pct,
+             fan_points[1].pwm_pct,
+             fan_points[2].pwm_pct,
+             fan_points[3].pwm_pct,
+             fan_points[4].pwm_pct);
 }
 
 static esp_err_t send_page(httpd_req_t *req, const char *message) {
     constexpr size_t PAGE_BUF_LEN = 24576;
-    char *body = static_cast<char *>(heap_caps_malloc(PAGE_BUF_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    char *body = static_cast<char *>(heap_caps_malloc(PAGE_BUF_LEN, MALLOC_CAP_8BIT));
     if (body == nullptr) {
         httpd_resp_set_status(req, "500 Internal Server Error");
         return httpd_resp_sendstr(req, "alloc failed");
@@ -1142,9 +1234,18 @@ static esp_err_t send_page(httpd_req_t *req, const char *message) {
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
+    httpd_resp_set_hdr(req, "Expires", "0");
     esp_err_t err = httpd_resp_send(req, body, send_len);
     free(body);
     return err;
+}
+
+static esp_err_t send_save_ok(httpd_req_t *req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    return httpd_resp_sendstr(req, "ok");
 }
 
 static std::string http_get_body(httpd_req_t *req) {
@@ -1230,10 +1331,15 @@ static esp_err_t handle_status(httpd_req_t *req) {
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
+    if (req->method == HTTP_GET) {
+        return send_page(req, "请使用页面里的保存按钮提交配置。");
+    }
     std::string body = http_get_body(req);
     Settings new_settings;
+    Settings old_settings;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     new_settings = s_settings;
+    old_settings = s_settings;
     xSemaphoreGive(s_state_mutex);
 
     std::string value;
@@ -1334,38 +1440,49 @@ static esp_err_t handle_save(httpd_req_t *req) {
     if (form_get_value(body, "fanPMax", &value)) {
         new_settings.fan_max_pwm_pct = clamp_byte(atoi(value.c_str()), new_settings.fan_min_pwm_pct, 100);
     }
-    if (form_get_value(body, "fanRise25", &value)) {
-        new_settings.fan_rise_curve_p25_pct = clamp_byte(atoi(value.c_str()), 0, 100);
+    if (form_get_value(body, "fanResponseMs", &value)) {
+        new_settings.fan_response_ms = static_cast<uint16_t>(std::min(5000, std::max(0, atoi(value.c_str()))));
     }
-    if (form_get_value(body, "fanRise50", &value)) {
-        new_settings.fan_rise_curve_p50_pct = clamp_byte(atoi(value.c_str()), 0, 100);
-    }
-    if (form_get_value(body, "fanRise75", &value)) {
-        new_settings.fan_rise_curve_p75_pct = clamp_byte(atoi(value.c_str()), 0, 100);
-    }
-    if (form_get_value(body, "fanFall25", &value)) {
-        new_settings.fan_fall_curve_p25_pct = clamp_byte(atoi(value.c_str()), 0, 100);
-    }
-    if (form_get_value(body, "fanFall50", &value)) {
-        new_settings.fan_fall_curve_p50_pct = clamp_byte(atoi(value.c_str()), 0, 100);
-    }
-    if (form_get_value(body, "fanFall75", &value)) {
-        new_settings.fan_fall_curve_p75_pct = clamp_byte(atoi(value.c_str()), 0, 100);
+    for (int i = 1; i <= 5; ++i) {
+        char pwm_key[16];
+        snprintf(pwm_key, sizeof(pwm_key), "fanPwm%d", i);
+        std::string pwm_value;
+        if (form_get_value(body, pwm_key, &pwm_value)) {
+            new_settings.fan_curve_pwm[i - 1] = clamp_byte(atoi(pwm_value.c_str()), 0, 100);
+        }
     }
 
     struct in_addr addr = {};
     if (inet_pton(AF_INET, new_settings.ps5_ip, &addr) != 1) {
-        return send_page(req, "PS5 IP 格式不正确。");
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return httpd_resp_sendstr(req, "PS5 IP 格式不正确。");
     }
 
     settings_sanitize(&new_settings);
+    bool wifi_changed = strcmp(old_settings.wifi_ssid, new_settings.wifi_ssid) != 0 ||
+                        strcmp(old_settings.wifi_password, new_settings.wifi_password) != 0;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_settings = new_settings;
     xSemaphoreGive(s_state_mutex);
-    ESP_ERROR_CHECK(settings_save());
-    ESP_ERROR_CHECK(wifi_apply_config());
+    esp_err_t save_err = settings_save();
+    if (save_err != ESP_OK) {
+        ESP_LOGE(TAG, "settings_save failed: %s", esp_err_to_name(save_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return httpd_resp_sendstr(req, "保存失败");
+    }
+    esp_err_t response_err = send_save_ok(req);
+    if (wifi_changed) {
+        esp_err_t wifi_err = wifi_apply_config();
+        if (wifi_err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi_apply_config failed after response: %s", esp_err_to_name(wifi_err));
+        }
+    }
 
-    return send_page(req, "配置已保存。");
+    return response_err;
 }
 
 static esp_err_t handle_test_abs(httpd_req_t *req) {
@@ -1391,12 +1508,14 @@ static esp_err_t http_start() {
     ESP_RETURN_ON_ERROR(httpd_start(&s_http_server, &config), TAG, "httpd_start");
 
     httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = handle_root, .user_ctx = nullptr};
+    httpd_uri_t save_get = {.uri = "/save", .method = HTTP_GET, .handler = handle_save, .user_ctx = nullptr};
     httpd_uri_t save = {.uri = "/save", .method = HTTP_POST, .handler = handle_save, .user_ctx = nullptr};
     httpd_uri_t test_abs = {.uri = "/test-abs", .method = HTTP_POST, .handler = handle_test_abs, .user_ctx = nullptr};
     httpd_uri_t test_tc = {.uri = "/test-tc", .method = HTTP_POST, .handler = handle_test_tc, .user_ctx = nullptr};
     httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = handle_status, .user_ctx = nullptr};
 
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_http_server, &root), TAG, "register /");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_http_server, &save_get), TAG, "register /save get");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_http_server, &save), TAG, "register /save");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_http_server, &test_abs), TAG, "register /test-abs");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(s_http_server, &test_tc), TAG, "register /test-tc");
@@ -1679,9 +1798,6 @@ static void control_task(void *) {
     EffectState rpm_state = {};
     AbsGateState rpm_gate = {};
     float fan_output_pct = 0.0f;
-    float last_speed_kph = 0.0f;
-    bool last_speed_valid = false;
-    bool fan_using_rise_curve = true;
     uint64_t last_tick_us = esp_timer_get_time();
 
     while (true) {
@@ -1699,6 +1815,10 @@ static void control_task(void *) {
         uint32_t now_ms = static_cast<uint32_t>(now_us / 1000ULL);
         bool packet_fresh = runtime.last_packet_ms != 0 &&
                             (now_ms - runtime.last_packet_ms) <= PACKET_TIMEOUT_MS;
+        bool fan_telemetry_active = packet_fresh &&
+                                    s_wifi_sta_connected &&
+                                    runtime.latest.in_race &&
+                                    !runtime.latest.is_paused;
         float fan_pct = 0.0f;
 
         uint8_t abs_state_cmd = 0;
@@ -1763,32 +1883,26 @@ static void control_task(void *) {
             rpm_gate = {};
         }
 
-        if (packet_fresh && s_wifi_sta_connected) {
-            if (!last_speed_valid) {
-                last_speed_kph = runtime.latest.speed_kph;
-                last_speed_valid = true;
-            } else {
-                float speed_delta = runtime.latest.speed_kph - last_speed_kph;
-                if (speed_delta > 0.5f) {
-                    fan_using_rise_curve = true;
-                } else if (speed_delta < -0.5f) {
-                    fan_using_rise_curve = false;
-                }
-                last_speed_kph = runtime.latest.speed_kph;
-            }
-            fan_pct = fan_curve_output(&settings, runtime.latest.speed_kph, fan_using_rise_curve);
-        } else if (runtime.last_packet_ms != 0 &&
+        if (fan_telemetry_active) {
+            fan_pct = fan_curve_output(&settings, runtime.latest.speed_kph);
+        } else if (packet_fresh &&
+                   s_wifi_sta_connected &&
+                   runtime.latest.in_race &&
+                   !runtime.latest.is_paused &&
+                   runtime.last_packet_ms != 0 &&
                    (now_ms - runtime.last_packet_ms) <= FAN_SIGNAL_HOLD_MS) {
             // Briefly hold the previous fan level through telemetry hiccups.
             fan_pct = fan_output_pct;
         } else {
             fan_pct = 0.0f;
-            last_speed_valid = false;
-            fan_using_rise_curve = true;
         }
 
-        float fan_step = (fan_pct >= fan_output_pct ? FAN_RISE_RATE_PCT_PER_S : FAN_FALL_RATE_PCT_PER_S) * dt;
-        fan_output_pct = move_towards(fan_output_pct, fan_pct, fan_step);
+        if (settings.fan_response_ms == 0) {
+            fan_output_pct = fan_pct;
+        } else {
+            float alpha = clamp01((dt * 1000.0f) / static_cast<float>(settings.fan_response_ms));
+            fan_output_pct = lerpf(fan_output_pct, fan_pct, alpha);
+        }
 
         uint8_t channel_state[3] = {0, 0, 0};
         uint8_t channel_freq[3] = {0, 0, 0};
