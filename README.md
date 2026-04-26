@@ -220,8 +220,8 @@ ESP32 GND  ----  外部电源 GND
 ### 1. 编译
 
 ```bash
-cd /Users/6yi/gt7-p1000-bridge-go/idf_usb_host_diag
-source /Users/6yi/esp/esp-idf-v5.3.5/export.sh
+cd gt7-esp32
+source $HOME/esp/esp-idf/export.sh
 idf.py set-target esp32s3
 idf.py build
 ```
@@ -239,8 +239,8 @@ PY
 ### 3. 烧录
 
 ```bash
-cd /Users/6yi/gt7-p1000-bridge-go/idf_usb_host_diag
-source /Users/6yi/esp/esp-idf-v5.3.5/export.sh
+cd gt7-esp32
+source $HOME/esp/esp-idf/export.sh
 idf.py -p /dev/tty.usbmodemXXXXX flash
 ```
 
