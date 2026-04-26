@@ -1,2 +1,5 @@
-idf_usb_host_diag/build/
+build/
+firmware/
+go.mod
+main.go
 gt7-p1000-bridge-go
