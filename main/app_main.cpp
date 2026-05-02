@@ -585,7 +585,12 @@ static bool parse_telemetry(const uint8_t *data, size_t len, Telemetry *t) {
 }
 
 static void update_rpm_gate(AbsGateState *state, const Telemetry *t, const Settings *settings, bool effects_enabled, float dt) {
-    float rpm_limit = t->rpm_alert_max > 100 ? static_cast<float>(t->rpm_alert_max) : static_cast<float>(t->rpm_alert_min);
+    float rpm_limit = 0.0f;
+    if (t->rpm_alert_max > 100) {
+        rpm_limit = static_cast<float>(t->rpm_alert_max);
+    } else if (t->rpm_alert_min > 100) {
+        rpm_limit = static_cast<float>(t->rpm_alert_min);
+    }
     float trigger_rpm = rpm_limit * (settings->rpm_trigger_pct / 100.0f);
     bool candidate_on = effects_enabled &&
                         settings->rpm_enable != 0 &&
@@ -1180,7 +1185,7 @@ static int render_page(char *body, size_t body_len, const char *message) {
              "<div class='row'><div><label>60%% 车速点占空比</label><input id='fanPwm3' type='number' min='0' max='100' name='fanPwm3' value='%u'></div><div><label>80%% 车速点占空比</label><input id='fanPwm4' type='number' min='0' max='100' name='fanPwm4' value='%u'></div></div>"
              "<label>100%% 车速点占空比</label><input id='fanPwm5' type='number' min='0' max='100' name='fanPwm5' value='%u'>"
              "<div id='saveStatus' class='muted' style='margin-top:12px'></div>"
-             "<div style='margin-top:16px'><button id='saveBtn' type='button'>保存配置</button><button class='ghost' type='submit' formaction='/test-abs'>测试 ABS</button><button class='ghost' type='submit' formaction='/test-tc'>测试 TC</button></div>"
+             "<div style='margin-top:16px'><button id='saveBtn' type='button'>保存配置</button><button id='testAbsBtn' class='ghost' type='button'>测试 ABS</button><button id='testTcBtn' class='ghost' type='button'>测试 TC</button></div>"
              "</form></div><script>"
              "(()=>{const q=id=>document.getElementById(id);const line=q('fanCurveLine');const ids=['fanPwm1','fanPwm2','fanPwm3','fanPwm4','fanPwm5'];const clamp=v=>Math.max(0,Math.min(100,Number(v)||0));const redraw=()=>{const vals=ids.map(id=>clamp(q(id).value));line.setAttribute('points',`0,90 48,${90-vals[0]*0.9} 96,${90-vals[1]*0.9} 144,${90-vals[2]*0.9} 192,${90-vals[3]*0.9} 240,${90-vals[4]*0.9}`);};ids.forEach(id=>q(id).addEventListener('input',redraw));redraw();})();"
              "(()=>{const form=document.getElementById('configForm');const btn=document.getElementById('saveBtn');const status=document.getElementById('saveStatus');"
@@ -1188,7 +1193,15 @@ static int render_page(char *body, size_t body_len, const char *message) {
              "try{const body=new URLSearchParams(new FormData(form));const res=await fetch('/save',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body.toString()});"
              "const text=(await res.text()).trim();if(!res.ok)throw new Error(text||`HTTP ${res.status}`);status.textContent='配置已保存';setTimeout(()=>window.location.href='/?t='+Date.now(),700);}"
              "catch(e){status.textContent='保存失败：'+(e&&e.message?e.message:'请求错误');}"
-             "finally{btn.disabled=false;}});})();"
+             "finally{btn.disabled=false;}});"
+             "const testAbsBtn=document.getElementById('testAbsBtn');const testTcBtn=document.getElementById('testTcBtn');"
+             "async function doTest(url,btn,label){btn.disabled=true;status.textContent='正在触发'+label+'...';"
+             "try{const res=await fetch(url,{method:'POST',cache:'no-store'});"
+             "const text=(await res.text()).trim();if(!res.ok)throw new Error(text||`HTTP ${res.status}`);status.textContent=label+'已触发';setTimeout(()=>status.textContent='',1500);}"
+             "catch(e){status.textContent=label+'失败：'+(e&&e.message?e.message:'请求错误');}"
+             "finally{btn.disabled=false;}}"
+             "testAbsBtn.addEventListener('click',()=>doTest('/test-abs',testAbsBtn,'ABS测试'));"
+             "testTcBtn.addEventListener('click',()=>doTest('/test-tc',testTcBtn,'TC测试'));})();"
              "</script></div></body></html>",
              msg_html.c_str(),
              s_wifi_ap_ip,
@@ -1525,21 +1538,21 @@ static esp_err_t handle_save(httpd_req_t *req) {
 }
 
 static esp_err_t handle_test_abs(httpd_req_t *req) {
-    http_get_body(req);
     uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_runtime.manual_abs_test_until_ms = now_ms + 1200;
     xSemaphoreGive(s_state_mutex);
-    return send_page(req, "已触发 ABS 测试脉冲。");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(req, "ok");
 }
 
 static esp_err_t handle_test_tc(httpd_req_t *req) {
-    http_get_body(req);
     uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_runtime.manual_tc_test_until_ms = now_ms + 1200;
     xSemaphoreGive(s_state_mutex);
-    return send_page(req, "已触发 TC 测试脉冲。");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(req, "ok");
 }
 
 static esp_err_t http_start() {
@@ -1900,8 +1913,12 @@ static void control_task(void *) {
             update_effect(&tc_state, tc_gate.latched ? runtime.latest.tc_raw_pct : 0.0f,
                           tc_gate.latched, !tc_gate.latched, dt, settings.tc_pulse_hz, now_us);
             update_rpm_gate(&rpm_gate, &runtime.latest, &settings, true, dt);
-            float rpm_limit = runtime.latest.rpm_alert_max > 100 ? static_cast<float>(runtime.latest.rpm_alert_max)
-                                                                 : static_cast<float>(runtime.latest.rpm_alert_min);
+            float rpm_limit = 0.0f;
+            if (runtime.latest.rpm_alert_max > 100) {
+                rpm_limit = static_cast<float>(runtime.latest.rpm_alert_max);
+            } else if (runtime.latest.rpm_alert_min > 100) {
+                rpm_limit = static_cast<float>(runtime.latest.rpm_alert_min);
+            }
             float rpm_trigger = rpm_limit * (settings.rpm_trigger_pct / 100.0f);
             float rpm_raw_pct = 0.0f;
             if (settings.rpm_enable != 0 && rpm_limit > 100.0f && runtime.latest.rpm >= rpm_trigger) {
@@ -1955,17 +1972,22 @@ static void control_task(void *) {
             channel_freq[settings.abs_channel] = abs_freq;
             channel_amp[settings.abs_channel] = abs_amp;
         }
-        if (command_stronger(tc_state_cmd, tc_freq, tc_amp,
-                             channel_state[settings.tc_channel], channel_freq[settings.tc_channel], channel_amp[settings.tc_channel])) {
-            channel_state[settings.tc_channel] = tc_state_cmd;
-            channel_freq[settings.tc_channel] = tc_freq;
-            channel_amp[settings.tc_channel] = tc_amp;
+        if (tc_state_cmd != 0) {
+            if (channel_state[settings.tc_channel] == 0 || tc_amp > channel_amp[settings.tc_channel] ||
+                (tc_amp == channel_amp[settings.tc_channel] && tc_freq > channel_freq[settings.tc_channel])) {
+                channel_state[settings.tc_channel] = tc_state_cmd;
+                channel_freq[settings.tc_channel] = tc_freq;
+                channel_amp[settings.tc_channel] = tc_amp;
+            }
         }
-        if (command_stronger(rpm_state_cmd, rpm_freq, rpm_amp,
-                             channel_state[settings.rpm_channel], channel_freq[settings.rpm_channel], channel_amp[settings.rpm_channel])) {
-            channel_state[settings.rpm_channel] = rpm_state_cmd;
-            channel_freq[settings.rpm_channel] = rpm_freq;
-            channel_amp[settings.rpm_channel] = rpm_amp;
+        if (rpm_state_cmd != 0) {
+            if (channel_state[settings.rpm_channel] == 0 ||
+                rpm_amp > channel_amp[settings.rpm_channel] ||
+                (rpm_amp == channel_amp[settings.rpm_channel] && rpm_freq > channel_freq[settings.rpm_channel])) {
+                channel_state[settings.rpm_channel] = rpm_state_cmd;
+                channel_freq[settings.rpm_channel] = rpm_freq;
+                channel_amp[settings.rpm_channel] = rpm_amp;
+            }
         }
 
         for (uint8_t channel = 0; channel < 3; ++channel) {
