@@ -1242,7 +1242,7 @@ static int render_page(char *body, size_t body_len, const char *message) {
 }
 
 static esp_err_t send_page(httpd_req_t *req, const char *message) {
-    constexpr size_t PAGE_BUF_LEN = 24576;
+    constexpr size_t PAGE_BUF_LEN = 28672;
     char *body = static_cast<char *>(heap_caps_malloc(PAGE_BUF_LEN, MALLOC_CAP_8BIT));
     if (body == nullptr) {
         httpd_resp_set_status(req, "500 Internal Server Error");
@@ -1525,6 +1525,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
 }
 
 static esp_err_t handle_test_abs(httpd_req_t *req) {
+    http_get_body(req);
     uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_runtime.manual_abs_test_until_ms = now_ms + 1200;
@@ -1533,6 +1534,7 @@ static esp_err_t handle_test_abs(httpd_req_t *req) {
 }
 
 static esp_err_t handle_test_tc(httpd_req_t *req) {
+    http_get_body(req);
     uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_runtime.manual_tc_test_until_ms = now_ms + 1200;
