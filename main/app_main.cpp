@@ -35,8 +35,16 @@ static const char *TAG = "gt7_hpr";
 
 static constexpr gpio_num_t APP_QUIT_PIN = GPIO_NUM_0;
 static constexpr size_t APP_EVENT_QUEUE_LEN = 16;
-static constexpr uint16_t P1000_VID = 0x0483;
-static constexpr uint16_t P1000_PID = 0x0525;
+static constexpr uint8_t DEVICE_TYPE_P1000 = 0;
+static constexpr uint8_t DEVICE_TYPE_P500  = 1;
+static constexpr uint8_t DEVICE_TYPE_P700  = 2;
+static constexpr uint8_t DEVICE_TYPE_P2000 = 3;
+
+static constexpr uint16_t DEVICE_VIDS[] = {0x0483, 0x3670, 0x3670, 0x3670};
+static constexpr uint16_t DEVICE_PIDS[] = {0x0525, 0x0903, 0x0905, 0x0902};
+static constexpr const char *DEVICE_NAMES[] = {"P1000", "P500", "P700", "P2000"};
+static constexpr uint8_t DEVICE_TYPE_COUNT = 4;
+
 static constexpr uint16_t GT7_SEND_PORT = 33739;
 static constexpr uint16_t GT7_RECV_PORT = 33740;
 static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 1000;
@@ -60,6 +68,7 @@ struct Settings {
     char wifi_ssid[64];
     char wifi_password[64];
     char ps5_ip[32];
+    uint8_t device_type;
     uint8_t abs_channel;
     uint8_t tc_channel;
     uint8_t rpm_channel;
@@ -765,6 +774,7 @@ static void make_rpm_command(float output_pct, const Settings *settings, uint8_t
 static void settings_defaults(Settings *s) {
     memset(s, 0, sizeof(*s));
     strncpy(s->ps5_ip, "192.168.2.153", sizeof(s->ps5_ip) - 1);
+    s->device_type = DEVICE_TYPE_P1000;
     s->abs_channel = 1;
     s->tc_channel = 2;
     s->rpm_channel = 2;
@@ -804,6 +814,7 @@ static void settings_defaults(Settings *s) {
 }
 
 static void settings_sanitize(Settings *s) {
+    s->device_type = (s->device_type < DEVICE_TYPE_COUNT) ? s->device_type : DEVICE_TYPE_P1000;
     s->abs_channel = clamp_channel(s->abs_channel);
     s->tc_channel = clamp_channel(s->tc_channel);
     s->rpm_channel = clamp_channel(s->rpm_channel);
@@ -858,6 +869,7 @@ static esp_err_t settings_load() {
     nvs_get_str(nvs, "wifi_pass", s_settings.wifi_password, &size);
     size = sizeof(s_settings.ps5_ip);
     nvs_get_str(nvs, "ps5_ip", s_settings.ps5_ip, &size);
+    nvs_get_u8(nvs, "dev_type", &s_settings.device_type);
     nvs_get_u8(nvs, "abs_ch", &s_settings.abs_channel);
     nvs_get_u8(nvs, "tc_ch", &s_settings.tc_channel);
     nvs_get_u8(nvs, "rpm_ch", &s_settings.rpm_channel);
@@ -962,6 +974,7 @@ static esp_err_t settings_save() {
     ESP_RETURN_ON_ERROR(nvs_set_str(nvs, "wifi_ssid", s_settings.wifi_ssid), TAG, "nvs_set_str ssid");
     ESP_RETURN_ON_ERROR(nvs_set_str(nvs, "wifi_pass", s_settings.wifi_password), TAG, "nvs_set_str pass");
     ESP_RETURN_ON_ERROR(nvs_set_str(nvs, "ps5_ip", s_settings.ps5_ip), TAG, "nvs_set_str ip");
+    ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "dev_type", s_settings.device_type), TAG, "nvs_set_u8 dev_type");
     ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "abs_ch", s_settings.abs_channel), TAG, "nvs_set_u8 abs_ch");
     ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "tc_ch", s_settings.tc_channel), TAG, "nvs_set_u8 tc_ch");
     ESP_RETURN_ON_ERROR(nvs_set_u8(nvs, "rpm_ch", s_settings.rpm_channel), TAG, "nvs_set_u8 rpm_ch");
@@ -1119,20 +1132,31 @@ static int render_page(char *body, size_t body_len, const char *message) {
              90.0f - (fan_points[2].pwm_pct * 0.9f),
              90.0f - (fan_points[3].pwm_pct * 0.9f),
              90.0f - (fan_points[4].pwm_pct * 0.9f));
+    char device_label[32];
+    snprintf(device_label, sizeof(device_label), "%s: %s",
+             DEVICE_NAMES[settings.device_type],
+             (s_p1000_handle != nullptr) ? "Connected" : "Waiting");
+
     return snprintf(body, body_len,
              "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
              "<title>GT7 HPR S3</title><style>"
              "body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#eef2f7;margin:0;color:#112033}"
              ".wrap{max-width:760px;margin:0 auto;padding:20px}.card{background:#fff;border-radius:14px;padding:16px;margin-bottom:14px}"
              ".row{display:grid;grid-template-columns:1fr 1fr;gap:12px}label{display:block;font-weight:700;margin:8px 0 6px}"
-             "input{width:100%%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;box-sizing:border-box}"
+             "input,select{width:100%%;padding:10px;border:1px solid #cbd5e1;border-radius:10px;box-sizing:border-box}"
              "input[type=checkbox]{width:auto;transform:scale(1.15);margin-right:8px;vertical-align:middle}"
              "button{padding:10px 14px;border:0;border-radius:10px;background:#0f766e;color:#fff;font-weight:700;margin-right:8px}"
              ".ghost{background:#334155}.muted{color:#5f7186}.ok{color:#0f766e;font-weight:700}.curvebox{background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:12px;margin-top:12px}"
              "</style></head><body><div class='wrap'>"
              "<div class='card'><h1 style='margin:0 0 6px'>GT7 HPR S3</h1><div class='muted'>稳定版完整配置页</div>%s</div>"
-             "<div class='card'><div>热点 IP: %s</div><div>路由 IP: %s</div><div>PS5 IP: %s</div><div>P1000: %s</div><div>当前风扇: %.0f%%</div></div>"
+             "<div class='card'><div>热点 IP: %s</div><div>路由 IP: %s</div><div>PS5 IP: %s</div><div>%s</div><div>当前风扇: %.0f%%</div></div>"
              "<div class='card'><form id='configForm' method='post' action='/save'>"
+             "<h2>设备选择</h2><label>使用哪个踏板设备</label><select name='deviceType'>"
+             "<option value='0'%s>Simagic P1000</option>"
+             "<option value='1'%s>Simagic P500</option>"
+             "<option value='2'%s>Simagic P700</option>"
+             "<option value='3'%s>Simagic P2000</option>"
+             "</select>"
              "<h2>网络设置</h2><div class='row'><div><label>要连接的 Wi‑Fi 名称</label><input name='wifiSsid' value='%s'></div><div><label>Wi‑Fi 密码</label><input name='wifiPassword' value='%s'></div></div>"
              "<label>PS5 的 IP 地址</label><input name='ps5IP' value='%s'>"
              "<h2>ABS 震动</h2><div class='row'><div><label>输出到哪个踏板 (0离合 1刹车 2油门)</label><input type='number' min='0' max='2' name='absChannel' value='%u'></div><div><label>整体震动力度 (%%，总强度)</label><input type='number' min='10' max='200' name='absStrPct' value='%.0f'></div></div>"
@@ -1170,8 +1194,12 @@ static int render_page(char *body, size_t body_len, const char *message) {
              s_wifi_ap_ip,
              s_wifi_sta_connected ? s_wifi_sta_ip : "-",
              settings.ps5_ip,
-             (s_p1000_handle != nullptr) ? "Connected" : "Waiting",
+             device_label,
              runtime.fan_output_pct,
+             settings.device_type == 0 ? " selected" : "",
+             settings.device_type == 1 ? " selected" : "",
+             settings.device_type == 2 ? " selected" : "",
+             settings.device_type == 3 ? " selected" : "",
              wifi_ssid.c_str(),
              wifi_password.c_str(),
              ps5_ip.c_str(),
@@ -1355,6 +1383,10 @@ static esp_err_t handle_save(httpd_req_t *req) {
         strncpy(new_settings.ps5_ip, value.c_str(), sizeof(new_settings.ps5_ip) - 1);
         new_settings.ps5_ip[sizeof(new_settings.ps5_ip) - 1] = '\0';
     }
+    if (form_get_value(body, "deviceType", &value)) {
+        uint8_t dt = static_cast<uint8_t>(atoi(value.c_str()));
+        new_settings.device_type = (dt < DEVICE_TYPE_COUNT) ? dt : DEVICE_TYPE_P1000;
+    }
     if (form_get_value(body, "absChannel", &value)) {
         new_settings.abs_channel = clamp_channel(atoi(value.c_str()));
     }
@@ -1463,8 +1495,15 @@ static esp_err_t handle_save(httpd_req_t *req) {
     settings_sanitize(&new_settings);
     bool wifi_changed = strcmp(old_settings.wifi_ssid, new_settings.wifi_ssid) != 0 ||
                         strcmp(old_settings.wifi_password, new_settings.wifi_password) != 0;
+    bool device_changed = old_settings.device_type != new_settings.device_type;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_settings = new_settings;
+    if (device_changed) {
+        s_p1000_handle = nullptr;
+        s_last_hpr_command[0] = 0xffffffffUL;
+        s_last_hpr_command[1] = 0xffffffffUL;
+        s_last_hpr_command[2] = 0xffffffffUL;
+    }
     xSemaphoreGive(s_state_mutex);
     esp_err_t save_err = settings_save();
     if (save_err != ESP_OK) {
@@ -1699,14 +1738,14 @@ static void handle_hid_connected(hid_host_device_handle_t handle) {
     ESP_ERROR_CHECK(hid_host_device_open(handle, &dev_config));
     ESP_ERROR_CHECK(hid_host_device_start(handle));
 
-    if (dev_info.VID == P1000_VID && dev_info.PID == P1000_PID) {
+    if (dev_info.VID == DEVICE_VIDS[s_settings.device_type] && dev_info.PID == DEVICE_PIDS[s_settings.device_type]) {
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
         s_p1000_handle = handle;
         xSemaphoreGive(s_state_mutex);
         s_last_hpr_command[0] = 0xffffffffUL;
         s_last_hpr_command[1] = 0xffffffffUL;
         s_last_hpr_command[2] = 0xffffffffUL;
-        ESP_LOGI(TAG, "P1000 connected and ready");
+        ESP_LOGI(TAG, "%s connected and ready", DEVICE_NAMES[s_settings.device_type]);
     }
 }
 
