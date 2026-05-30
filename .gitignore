@@ -1,5 +1,5 @@
 build/
-firmware/
+/firmware/
 go.mod
 main.go
 gt7-p1000-bridge-go
